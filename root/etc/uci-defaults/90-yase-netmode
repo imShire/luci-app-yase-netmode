@@ -1,5 +1,7 @@
 #!/bin/sh
 
 /usr/sbin/yase-netmode >/dev/null 2>&1 || true
+/etc/init.d/yase-netmode enable
+/etc/init.d/yase-netmode start
 
 exit 0

@@ -8,6 +8,10 @@
 TAG="yase-netmode"
 LOCK_DIR="/var/lock/yase-netmode.lock"
 EXIT_STATE_FILE="/var/run/yase-netmode.exit"
+HEALTH_STATE_FILE="/var/run/yase-netmode.health"
+IPV6_RETRY_FILE="/var/run/yase-netmode.ipv6-retry"
+OFFLINE_METRIC=1000
+IPV6_RETRY_INTERVAL=60
 
 # Off-link targets used to ask the kernel which exit it would really use. Any
 # globally routable address works; these are only ever looked up, never sent to.
@@ -139,6 +143,166 @@ has_default_route() {
 	'
 }
 
+load_health_state() {
+	local key value
+	WAN_HEALTH=unknown
+	MODEM_HEALTH=unknown
+	[ -r "$HEALTH_STATE_FILE" ] || return 0
+	while IFS='=' read -r key value; do
+		case "$key" in
+			wan) [ "$value" = "up" ] || [ "$value" = "down" ] || value=unknown; WAN_HEALTH="$value" ;;
+			modem) [ "$value" = "up" ] || [ "$value" = "down" ] || value=unknown; MODEM_HEALTH="$value" ;;
+		esac
+	done < "$HEALTH_STATE_FILE"
+}
+
+store_health_state() {
+	local temporary="${HEALTH_STATE_FILE}.new.$$"
+	umask 077
+	printf 'wan=%s\nmodem=%s\n' "$1" "$2" > "$temporary" || return 1
+	mv -f "$temporary" "$HEALTH_STATE_FILE"
+}
+
+# A static or DHCP classless route can overlap the interface's own connected
+# prefix. On renewal that may replace the connected route and make the default
+# gateway unreachable, while netifd still reports the interface as up. Rebuild
+# either route from netifd's desired state, without touching other static routes.
+ensure_policy_route() {
+	local owner="$1" section device up state enabled metric desired json gateway default_target address mask network prefix temporary
+	case "$owner" in
+		wan) section=wan; device="$WAN_DEVICE"; up="$WAN_UP"; state="$WAN_HEALTH" ;;
+		modem) section="$MODEM_PRIMARY"; device="$MODEM_DEVICE"; up="$MODEM_UP"; state="$MODEM_HEALTH" ;;
+		*) return 0 ;;
+	esac
+	[ -n "$section" ] && [ "$up" = "1" ] && [ -n "$device" ] || return 0
+	enabled="$(uci -q get "network.${section}.defaultroute" || echo 1)"
+	[ "$enabled" = "1" ] || return 0
+
+	json="$(ubus call "network.interface.$section" status 2>/dev/null || true)"
+	[ -n "$json" ] || return 0
+	gateway="$(printf '%s' "$json" | jsonfilter -e '@.route[@.target="0.0.0.0" && @.mask=0].nexthop' 2>/dev/null | head -n 1)"
+	default_target="$(printf '%s' "$json" | jsonfilter -e '@.route[@.target="0.0.0.0" && @.mask=0].target' 2>/dev/null | head -n 1)"
+	address="$(printf '%s' "$json" | jsonfilter -e '@["ipv4-address"][0].address' 2>/dev/null | head -n 1)"
+	mask="$(printf '%s' "$json" | jsonfilter -e '@["ipv4-address"][0].mask' 2>/dev/null | head -n 1)"
+	[ -n "$address" ] && [ -n "$mask" ] || return 1
+	[ "$default_target" = "0.0.0.0" ] || return 0
+	case "$gateway" in *[!0-9.]*) return 1 ;; esac
+
+	metric="$(uci -q get "network.${section}.metric" || echo 50)"
+	case "$metric" in ''|*[!0-9]*) metric=50 ;; esac
+	desired="$metric"
+	[ "$state" != "down" ] || desired=$((OFFLINE_METRIC + metric))
+	temporary="$(ipcalc.sh "$address/$mask" 2>/dev/null || true)"
+	network="$(printf '%s\n' "$temporary" | sed -n 's/^NETWORK=//p')"
+	prefix="$(printf '%s\n' "$temporary" | sed -n 's/^PREFIX=//p')"
+	[ -n "$network" ] && [ -n "$prefix" ] || return 1
+
+	if ! ip -4 route show table main 2>/dev/null | awk -v prefix="$network/$prefix" -v device="$device" '
+		$1 != prefix { next }
+		{
+			dev_match = 0; via = 0
+			for (i = 2; i <= NF; i++) {
+				if ($i == "dev" && $(i + 1) == device) dev_match = 1
+				if ($i == "via") via = 1
+			}
+			if (dev_match && !via) found = 1
+		}
+		END { exit found ? 0 : 1 }
+	'; then
+		ip -4 route replace "$network/$prefix" dev "$device" proto static scope link src "$address" metric "$metric" || return 1
+		logger -t "$TAG" "restored missing $owner connected route $network/$prefix"
+	fi
+	if has_default_route 4 "$device"; then
+		return 0
+	fi
+	set -- default
+	[ -z "$gateway" ] || set -- "$@" via "$gateway"
+	set -- "$@" dev "$device" proto static src "$address" metric "$desired"
+	ip -4 route replace "$@" || return 1
+	logger -t "$TAG" "restored missing $owner IPv4 default route from netifd metric=$desired"
+}
+
+ensure_policy_routes() {
+	local result=0
+	ensure_policy_route wan || result=1
+	ensure_policy_route modem || result=1
+	return "$result"
+}
+
+# Health failures must not take down the interface: its address and connected
+# route are still needed to probe for recovery. Demote only its default route.
+# A hotplug/DHCP update may restore netifd's metric, so enforce it every pass.
+apply_health_route() {
+	local owner="$1" section device state enabled metric desired routes current route_metric without_metric target added action
+	case "$owner" in
+		wan) section=wan; device="$WAN_DEVICE"; state="$WAN_HEALTH" ;;
+		modem) section="$MODEM_PRIMARY"; device="$MODEM_DEVICE"; state="$MODEM_HEALTH" ;;
+		*) return 0 ;;
+	esac
+	case "$state" in up|down) ;; *) return 0 ;; esac
+	[ -n "$section" ] && [ -n "$device" ] || return 0
+	enabled="$(uci -q get "network.${section}.defaultroute" || echo 1)"
+	[ "$enabled" = "1" ] || return 0
+	metric="$(uci -q get "network.${section}.metric" || echo 50)"
+	case "$metric" in ''|*[!0-9]*) metric=50 ;; esac
+	desired="$metric"
+	action="restored recovered"
+	[ "$state" = "up" ] || {
+		desired=$((OFFLINE_METRIC + metric))
+		action="demoted failed"
+	}
+	routes="$(ip -4 route show default 2>/dev/null | awk -v device="$device" '
+		{
+			for (i = 1; i < NF; i++) if ($i == "dev" && $(i + 1) == device) {
+				line = ""
+				for (j = 1; j <= NF; j++) line = line (j > 1 ? " " : "") $j
+				print line
+				break
+			}
+		}
+	')"
+	[ -n "$routes" ] || return 0
+
+	# Metric is part of an IPv4 route's key. `ip route replace` with a new
+	# metric therefore adds a second route instead of replacing the old one.
+	# Add the desired key first, then delete the exact old key. Also clean up
+	# duplicates left by an earlier interrupted or faulty reconciliation.
+	printf '%s\n' "$routes" | while IFS= read -r current; do
+		set -- $current
+		route_metric=0
+		without_metric=""
+		while [ "$#" -gt 0 ]; do
+			if [ "$1" = "metric" ] && [ "$#" -gt 1 ]; then
+				route_metric="$2"
+				shift 2
+				continue
+			fi
+			without_metric="${without_metric:+$without_metric }$1"
+			shift
+		done
+		case "$route_metric" in ''|*[!0-9]*) route_metric=0 ;; esac
+		[ "$route_metric" != "$desired" ] || continue
+		target="$without_metric metric $desired"
+		added=0
+		if ! printf '%s\n' "$routes" | grep -Fqx "$target"; then
+			ip -4 route add $target || exit 1
+			added=1
+		fi
+		if ! ip -4 route del $current; then
+			[ "$added" = "0" ] || ip -4 route del $target >/dev/null 2>&1 || true
+			exit 1
+		fi
+		logger -t "$TAG" "$action $owner IPv4 default route to metric=$desired"
+	done
+}
+
+apply_health_routes() {
+	local result=0
+	apply_health_route wan || result=1
+	apply_health_route modem || result=1
+	return "$result"
+}
+
 device_matches() {
 	local device="$1" candidate
 	shift
@@ -258,6 +422,11 @@ read_live_state() {
 
 print_status() {
 	read_live_state
+	load_health_state
+	case "$mode" in wan_first|modem_first) ;; *) WAN_HEALTH=unknown; MODEM_HEALTH=unknown ;; esac
+	[ "$HEALTH_ENABLED" = "1" ] || { WAN_HEALTH=unknown; MODEM_HEALTH=unknown; }
+	[ "$WAN_HEALTH" != "down" ] || WAN4_READY=0
+	[ "$MODEM_HEALTH" != "down" ] || MODEM4_READY=0
 
 	echo "mode=$mode"
 	echo "ipv6_policy=follow_preferred"
@@ -274,6 +443,12 @@ print_status() {
 	echo "modem4_ready=$MODEM4_READY"
 	echo "modem6_ready=$MODEM6_READY"
 	echo "modem_device=$MODEM_DEVICE"
+	echo "health_enabled=$HEALTH_ENABLED"
+	echo "wan_health=$WAN_HEALTH"
+	echo "modem_health=$MODEM_HEALTH"
+	echo "health_interval=$HEALTH_INTERVAL"
+	echo "health_failures=$HEALTH_FAILURES"
+	echo "health_recoveries=$HEALTH_RECOVERIES"
 	echo "modem_interface=$MODEM_PRIMARY"
 	echo "modem6_interface=$MODEM6_PRIMARY"
 	echo "active4=$ACTIVE4"
@@ -323,7 +498,7 @@ select_ipv6_owner() {
 }
 
 align_ipv6_to_active4() {
-	local previous_owner
+	local previous_owner manage now last last_owner last_time selected_up parent_up
 
 	select_ipv6_owner
 	previous_owner="$(uci -q get yase_netmode.settings.ipv6_owner || true)"
@@ -351,25 +526,141 @@ align_ipv6_to_active4() {
 	fi
 	[ "$NETWORK_CHANGED" = "0" ] || uci -q commit network || return 1
 
-	case "$IPV6_OWNER" in
-		modem)
-			[ "$WAN6_UP" != "1" ] || ifdown wan6 >/dev/null 2>&1 || true
-			if [ "$MODEM_UP" = "1" ] && [ "$MODEM6_UP" != "1" ] && [ -n "$MODEM6_PRIMARY" ]; then
-				ifup "$MODEM6_PRIMARY" >/dev/null 2>&1 || true
-			fi
-			;;
-		wan)
-			[ "$MODEM6_UP" != "1" ] || ifdown "$MODEM6_PRIMARY" >/dev/null 2>&1 || true
-			if [ "$WAN_UP" = "1" ] && [ "$WAN6_UP" != "1" ]; then
-				ifup wan6 >/dev/null 2>&1 || true
-			fi
-			;;
-	esac
+	manage=0
+	if [ "$previous_owner" != "$IPV6_OWNER" ] || [ "$action" = "apply" ] || [ "$action" = "set" ]; then
+		manage=1
+	else
+		selected_up=1
+		parent_up=0
+		case "$IPV6_OWNER" in
+			modem)
+				parent_up="$MODEM_UP"
+				[ -z "$MODEM6_PRIMARY" ] || selected_up="$MODEM6_UP"
+				;;
+			wan) parent_up="$WAN_UP"; selected_up="$WAN6_UP" ;;
+		esac
+		if [ "$parent_up" = "1" ] && [ "$selected_up" != "1" ]; then
+			now="$(date +%s)"
+			last="$(cat "$IPV6_RETRY_FILE" 2>/dev/null || true)"
+			last_owner="${last%%:*}"
+			last_time="${last#*:}"
+			[ "$last_owner" = "$IPV6_OWNER" ] || last_time=0
+			case "$last_time" in ''|*[!0-9]*) last_time=0 ;; esac
+			[ "$last_time" -le "$now" ] || last_time=0
+			[ $((now - last_time)) -lt "$IPV6_RETRY_INTERVAL" ] || manage=1
+		fi
+	fi
+
+	if [ "$manage" = "1" ]; then
+		case "$IPV6_OWNER" in
+			modem)
+				[ "$WAN6_UP" != "1" ] || ifdown wan6 >/dev/null 2>&1 || true
+				if [ "$MODEM_UP" = "1" ] && [ "$MODEM6_UP" != "1" ] && [ -n "$MODEM6_PRIMARY" ]; then
+					printf '%s:%s\n' "$IPV6_OWNER" "$(date +%s)" > "$IPV6_RETRY_FILE"
+					ifup "$MODEM6_PRIMARY" >/dev/null 2>&1 || true
+				fi
+				;;
+			wan)
+				[ "$MODEM6_UP" != "1" ] || ifdown "$MODEM6_PRIMARY" >/dev/null 2>&1 || true
+				if [ "$WAN_UP" = "1" ] && [ "$WAN6_UP" != "1" ]; then
+					printf '%s:%s\n' "$IPV6_OWNER" "$(date +%s)" > "$IPV6_RETRY_FILE"
+					ifup wan6 >/dev/null 2>&1 || true
+				fi
+				;;
+		esac
+	fi
 
 	if [ "$previous_owner" != "$IPV6_OWNER" ]; then
 		logger -t "$TAG" "IPv6 owner changed ${previous_owner:-none}->${IPV6_OWNER} active4=${ACTIVE4} mode=${mode}"
 	fi
 	return 0
+}
+
+probe_uplink() {
+	local owner="$1" device up target found=0
+	case "$owner" in
+		wan) device="$WAN_DEVICE"; up="$WAN_UP" ;;
+		modem) device="$MODEM_DEVICE"; up="$MODEM_UP" ;;
+		*) return 1 ;;
+	esac
+	[ "$up" = "1" ] && [ -n "$device" ] || return 1
+	for target in $HEALTH_TARGETS; do
+		case "$target" in ''|*[!0-9.]*) continue ;; esac
+		found=1
+		ping -4 -q -I "$device" -c 1 -W "$HEALTH_TIMEOUT" "$target" >/dev/null 2>&1 || return 1
+	done
+	[ "$found" = "1" ]
+}
+
+update_uplink_health() {
+	local owner="$1" reachable="$2" old_state new_state failures recoveries
+	case "$owner" in
+		wan) old_state="$MONITOR_WAN_STATE"; failures="$WAN_FAILURE_COUNT"; recoveries="$WAN_RECOVERY_COUNT" ;;
+		modem) old_state="$MONITOR_MODEM_STATE"; failures="$MODEM_FAILURE_COUNT"; recoveries="$MODEM_RECOVERY_COUNT" ;;
+		*) return 1 ;;
+	esac
+	new_state="$old_state"
+	if [ "$reachable" = "0" ]; then
+		failures=0
+		if [ "$old_state" = "down" ]; then
+			recoveries=$((recoveries + 1))
+			[ "$recoveries" -lt "$HEALTH_RECOVERIES" ] || new_state=up
+		else
+			recoveries=0
+		fi
+	else
+		recoveries=0
+		if [ "$old_state" = "up" ]; then
+			failures=$((failures + 1))
+			[ "$failures" -lt "$HEALTH_FAILURES" ] || new_state=down
+		else
+			failures=0
+		fi
+	fi
+	case "$owner" in
+		wan)
+			MONITOR_WAN_STATE="$new_state"; WAN_FAILURE_COUNT="$failures"; WAN_RECOVERY_COUNT="$recoveries"
+			;;
+		modem)
+			MONITOR_MODEM_STATE="$new_state"; MODEM_FAILURE_COUNT="$failures"; MODEM_RECOVERY_COUNT="$recoveries"
+			;;
+	esac
+	[ "$old_state" != "$new_state" ] || return 0
+	logger -t "$TAG" "$owner Internet health changed $old_state->$new_state"
+}
+
+monitor_loop() {
+	load_health_state
+	MONITOR_WAN_STATE="$WAN_HEALTH"
+	MONITOR_MODEM_STATE="$MODEM_HEALTH"
+	[ "$MONITOR_WAN_STATE" != "unknown" ] || MONITOR_WAN_STATE=up
+	[ "$MONITOR_MODEM_STATE" != "unknown" ] || MONITOR_MODEM_STATE=up
+	WAN_FAILURE_COUNT=0; WAN_RECOVERY_COUNT=0
+	MODEM_FAILURE_COUNT=0; MODEM_RECOVERY_COUNT=0
+
+	while :; do
+		mode="$(uci -q get yase_netmode.settings.mode || echo wan_first)"
+		normalize_mode
+		read_health_settings
+		case "$mode" in wan_first|modem_first) ;; *) mode=disabled ;; esac
+		if [ "$HEALTH_ENABLED" = "1" ] && [ "$mode" != "disabled" ]; then
+			read_live_state
+			probe_uplink wan
+			update_uplink_health wan "$?"
+			probe_uplink modem
+			update_uplink_health modem "$?"
+			store_health_state "$MONITOR_WAN_STATE" "$MONITOR_MODEM_STATE" || logger -t "$TAG" "failed to save Internet health state"
+			# Reconcile even without a state transition: DHCP renewals and link
+			# events can otherwise silently undo a failed route's demotion.
+			"$0" reconcile >/dev/null 2>&1 || true
+		else
+			store_health_state unknown unknown || true
+			# Only modes do not need Internet health transitions, but still
+			# repair a selected DHCP route if netifd loses it on renewal.
+			"$0" reconcile >/dev/null 2>&1 || true
+		fi
+		sleep "$HEALTH_INTERVAL"
+	done
 }
 
 acquire_lock() {
@@ -454,12 +745,29 @@ apply_policy() {
 }
 
 normalize_mode
+read_health_settings() {
+	HEALTH_ENABLED="$(uci -q get yase_netmode.settings.health_enabled || echo 1)"
+	HEALTH_INTERVAL="$(uci -q get yase_netmode.settings.health_interval || echo 5)"
+	HEALTH_TIMEOUT="$(uci -q get yase_netmode.settings.health_timeout || echo 2)"
+	HEALTH_FAILURES="$(uci -q get yase_netmode.settings.health_failures || echo 10)"
+	HEALTH_RECOVERIES="$(uci -q get yase_netmode.settings.health_recoveries || echo 10)"
+	HEALTH_TARGETS="$(uci -q get yase_netmode.settings.health_targets || echo '223.5.5.5 119.29.29.29')"
+
+	case "$HEALTH_ENABLED" in 0|1) ;; *) HEALTH_ENABLED=1 ;; esac
+	case "$HEALTH_INTERVAL" in ''|*[!0-9]*|0) HEALTH_INTERVAL=5 ;; esac
+	case "$HEALTH_TIMEOUT" in ''|*[!0-9]*|0) HEALTH_TIMEOUT=2 ;; esac
+	case "$HEALTH_FAILURES" in ''|*[!0-9]*|0) HEALTH_FAILURES=10 ;; esac
+	case "$HEALTH_RECOVERIES" in ''|*[!0-9]*|0) HEALTH_RECOVERIES=10 ;; esac
+}
+
+read_health_settings
 action="${1:-}"
 case "$action" in
 	status)
 		print_status
 		exit 0
 		;;
+	monitor) ;;
 	set)
 		case "${2:-}" in
 			wan_first|modem_first|wan_only|modem_only) mode="$2" ;;
@@ -468,8 +776,13 @@ case "$action" in
 		;;
 	reconcile) ;;
 	apply|'') ;;
-	*) echo "Usage: $0 {status|apply|reconcile|set MODE}" >&2; exit 64 ;;
+	*) echo "Usage: $0 {status|apply|reconcile|monitor|set MODE}" >&2; exit 64 ;;
 esac
+
+if [ "$action" = "monitor" ]; then
+	monitor_loop
+	exit 0
+fi
 
 if ! acquire_lock; then
 	echo "another exit policy update is already running" >&2
@@ -478,6 +791,15 @@ fi
 trap release_lock EXIT INT TERM
 
 if [ "$action" = "reconcile" ]; then
+	read_live_state
+	load_health_state
+	case "$mode" in
+		wan_first|modem_first) [ "$HEALTH_ENABLED" = "1" ] || { WAN_HEALTH=up; MODEM_HEALTH=up; } ;;
+		*) WAN_HEALTH=up; MODEM_HEALTH=up ;;
+	esac
+	ensure_policy_routes || logger -t "$TAG" "failed to restore a policy-enabled IPv4 default route"
+	# Disabled health checks and only modes must never retain an offline metric.
+	apply_health_routes || logger -t "$TAG" "failed to enforce an IPv4 route metric"
 	if ! align_ipv6_to_active4; then
 		logger -t "$TAG" "failed to align IPv6 with the active IPv4 exit"
 		exit 1
@@ -504,6 +826,9 @@ if [ "$action" = "apply" ] || [ "$action" = "set" ]; then
 	# this also enables IPv6 on the backup only after IPv4 has failed over.
 	sleep 1
 	align_ipv6_to_active4 || true
+	if [ -x /etc/init.d/yase-netmode ]; then
+		/etc/init.d/yase-netmode restart >/dev/null 2>&1 || true
+	fi
 	logger -t "$TAG" "applied exit policy mode=$mode"
 fi
 

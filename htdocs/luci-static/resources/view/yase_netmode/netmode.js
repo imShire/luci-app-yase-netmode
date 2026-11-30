@@ -46,7 +46,7 @@ return view.extend({
 			'.h5net-cardtop{display:flex;align-items:flex-start;justify-content:space-between;gap:10px}.h5net-name{display:flex;align-items:center;gap:10px}',
 			'.h5net-icon{display:flex;align-items:center;justify-content:center;width:38px;height:38px;border-radius:10px;background:rgba(79,143,247,.10);color:var(--net-blue-t);font-size:12px;font-weight:700}.h5net-card.modem .h5net-icon{background:rgba(49,185,133,.10);color:var(--net-green-t)}',
 			'.h5net-name h3{margin:0 0 2px;font-size:16px}.h5net-role{color:var(--text-color-medium,#666);font-size:12px}',
-			'.h5net-state{display:inline-flex;align-items:center;gap:6px;font-size:12px;font-weight:600;color:var(--text-color-medium,#666);white-space:nowrap}.h5net-state:before{content:"";width:7px;height:7px;border-radius:50%;background:currentColor}.h5net-state.up{color:var(--net-green-t)}',
+			'.h5net-state{display:inline-flex;align-items:center;gap:6px;font-size:12px;font-weight:600;color:var(--text-color-medium,#666);white-space:nowrap}.h5net-state:before{content:"";width:7px;height:7px;border-radius:50%;background:currentColor}.h5net-state.up{color:var(--net-green-t)}.h5net-state.down{color:var(--net-red-t)}',
 			'.h5net-protos{display:flex;flex-wrap:wrap;gap:7px;margin-top:15px}.h5net-proto{padding:5px 8px;border-radius:7px;background:var(--background-color-low,#f5f5f5);font-size:12px;color:var(--text-color-medium,#666)}.h5net-proto.current{background:rgba(49,185,133,.11);color:var(--net-green-t);font-weight:600}.h5net-proto.ready{background:rgba(79,143,247,.10);color:var(--net-blue-t);font-weight:600}',
 			'.h5net-modes{margin-top:20px}',
 			'.h5net-modes-label{margin:0 0 8px;color:var(--text-color-medium,#666);font-size:12px;font-weight:600}',
@@ -94,8 +94,9 @@ return view.extend({
 		return position === 0 ? '1 · ' + _('Preferred exit') : '2 · ' + _('Fallback exit');
 	},
 
-	connectionState: function(present, up) {
+	connectionState: function(present, up, health) {
 		if (present !== '1') return { label: _('Not configured'), cls: 'idle' };
+		if (health === 'down') return { label: _('Internet unreachable'), cls: 'down' };
 		if (up === '1') return { label: _('Connected'), cls: 'up' };
 		return { label: _('Disconnected'), cls: 'idle' };
 	},
@@ -137,7 +138,8 @@ return view.extend({
 		var ready6 = modem ? (data.modem6_ready || up6) : (data.wan6_ready || up6);
 		var active4 = data.active4 === kind;
 		var active6 = data.active6 === kind;
-		var state = this.connectionState(present, (up4 === '1' || up6 === '1') ? '1' : '0');
+		var health = modem ? data.modem_health : data.wan_health;
+		var state = this.connectionState(present, (up4 === '1' || up6 === '1') ? '1' : '0', health);
 		var cls = 'h5net-card ' + (modem ? 'modem' : 'wan') + ((active4 || active6) ? ' inuse' : '');
 
 		return E('div', { 'class': cls }, [
@@ -165,6 +167,8 @@ return view.extend({
 		var active = data.active4 !== 'none' ? data.active4 : data.active6;
 
 		if (active === 'none') return _('No default route is currently available. Check the cable or 5G connection.');
+		if (data.wan_health === 'down' && data.modem_health === 'down')
+			return _('Neither uplink can reach both health-check targets.');
 		if (mode === 'wan_only' || mode === 'modem_only')
 			return _('Only %s is enabled by the current policy.').format(this.exitLabel(preferred));
 		if (active === fallback && data.active6 === 'none')

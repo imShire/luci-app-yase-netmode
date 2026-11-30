@@ -5,6 +5,16 @@ case "$ACTION" in
 	*) exit 0 ;;
 esac
 
+# An unsuccessful DHCPv6 start emits ifdown. reconcile may start the selected
+# IPv6 client, so handling that ifdown would immediately start it again and
+# create a self-sustaining loop. IPv4 events still cover every exit failover.
+if [ "$ACTION" = "ifdown" ]; then
+	case "$INTERFACE" in
+		wan|usbwan) ;;
+		*) exit 0 ;;
+	esac
+fi
+
 case "$INTERFACE" in
 	wan|wan6|usbwan|usbwan6|@usbwan) ;;
 	*)

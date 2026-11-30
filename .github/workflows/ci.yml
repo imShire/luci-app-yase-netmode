@@ -17,9 +17,18 @@ jobs:
       - name: Check shell syntax
         run: |
           sh -n root/etc/hotplug.d/iface/95-yase-netmode
+          sh -n root/etc/udhcpc.user.d/95-yase-netmode
+          sh -n root/etc/init.d/yase-netmode
           sh -n root/etc/uci-defaults/90-yase-netmode
           sh -n root/usr/sbin/yase-netmode
           sh -n root/usr/sbin/yase-netmode-status
+      - name: Run failover regression tests
+        run: bash tests/health-check.sh
+      - name: Check executable modes
+        run: |
+          for file in root/etc/init.d/yase-netmode root/etc/udhcpc.user.d/95-yase-netmode root/etc/hotplug.d/iface/95-yase-netmode root/etc/uci-defaults/90-yase-netmode root/usr/sbin/yase-netmode root/usr/sbin/yase-netmode-status; do
+            test "$(git ls-files -s "$file" | awk '{print $1}')" = "100755"
+          done
       - name: Check LuCI JavaScript syntax
         run: node --check htdocs/luci-static/resources/view/yase_netmode/netmode.js
       - name: Validate JSON metadata

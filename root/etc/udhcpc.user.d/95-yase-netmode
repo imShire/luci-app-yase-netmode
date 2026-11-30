@@ -1,0 +1,21 @@
+#!/bin/sh
+
+# Run after netifd has consumed a DHCP renew/bound update. Static or classless
+# routes can overlap the client's own subnet; if that displaces the connected
+# route and drops the default route, reconcile restores netifd's desired state.
+case "$1" in
+	bound|renew) ;;
+	*) exit 0 ;;
+esac
+
+case "$INTERFACE" in
+	wan|usbwan) ;;
+	*) exit 0 ;;
+esac
+
+(
+	sleep 1
+	/usr/sbin/yase-netmode reconcile >/dev/null 2>&1 || true
+) &
+
+exit 0
